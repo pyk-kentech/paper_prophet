@@ -1,0 +1,1193 @@
+% PROPHET part 2 -- full first draft (2026-12-21)
+% Target: USENIX Security '27 Cycle 2, official template (usenix.sty, unmodified).
+\documentclass[letterpaper,twocolumn,10pt]{article}
+\usepackage{usenix}
+\usepackage{booktabs}
+\usepackage{amsmath}
+\usepackage{graphicx}
+
+\newcommand{\todo}[1]{\textcolor{red}{[TODO: #1]}}
+\newcommand{\lin}{\textsc{Lin}}
+\newcommand{\lina}{\textsc{Lin-A}}
+\newcommand{\linas}{\textsc{Lin-AS}}
+\newcommand{\linaz}{\textsc{Lin-A0}}
+\newcommand{\linal}{\textsc{Prophet}}
+\newcommand{\linalg}{\textsc{Prophet-G}}
+\newcommand{\tied}{\textsc{Tied}}
+\newcommand{\mixed}{\textsc{Mixed}}
+\newcommand{\dropc}{\textsc{DropC}}
+
+\title{\Large \bf PROPHET: Testing and Removing Collection-Procedure Shortcuts\\
+in Next-Action Prediction on Host Logs}
+\author{{\rm Anonymous submission}}
+\date{}
+
+\begin{document}
+\maketitle
+
+% ===========================================================================
+\begin{abstract}
+Models that predict an attacker's next action from host process logs are trained and
+tested on lab collections, and a lab holds constant what a deployment does not. We study
+three such constants: the benign workload that runs beside each attack, the wait before
+the first attack action, and the presence of the implant's start record. On a Windows
+testbed we collect new data in which one constant is changed at a time, and find that all
+three are shortcuts. Exchanging the workloads lowers accuracy from 99.3--99.4\% to
+74.1--78.3\%. Lengthening the wait from 2.3\,s to 9.5\,s takes models built to ignore
+background from 99.4--100\% to 27.7--41.3\% on early predictions. Starting the implant
+before recording leaves them at 23.8--41.3\%. Passing one test does not carry over
+to the others, and three further architectures fail the wait test too. We present \linal, which
+isolates the attack's process lineage and is trained with augmented recording windows and
+waits. Its early accuracy is 96.3--100\% at a 20\,s wait, 90.0--100\% at 45\,s, beyond any
+training wait, and 92.3--97.3\% without the start record. Its weakest condition is a 4\,s
+wait with background running, at 80.6--83.3\%. Decision rules for the primary comparisons
+were fixed before collection.
+\end{abstract}
+
+% ===========================================================================
+\section{Introduction}
+
+Knowing what an intruder will do next lets a defender act first: isolate the host that
+is about to be reached, or watch the file that is about to be staged. A line of
+work forecasts the attacker's next step from security events, alerts or endpoint
+provenance~\cite{tiresias,efi,deepcase,babalau}. For host audit logs, attack actions
+with labels and times exist only in lab collections, so such a predictor is trained and
+tested in a lab, and lab scores have a poor record outside it. Behavioral malware detectors that exceed 90\% on sandbox traces fall
+to about 20\% on endpoint traces~\cite{kaya}. On CIC-IDS2018, the F1 score of a
+detector for one attack class falls from 0.87 to 0.12 once the timestamp is removed from
+its input~\cite{flood}. A provenance-based detector that scores 0.999 on an attack
+recorded under one benign persona scores 0.097 on the same attack under
+another~\cite{pidsbench}.
+
+These failures have a common source. A lab collection is produced by a procedure, and a
+procedure holds things constant. The same benign workload runs whenever a given attack
+runs. The recording starts, the attack tooling is launched, and the first action follows
+after the same short wait every time. The implant is always launched after recording has
+started, so its process-start record is always in the log. None of this holds in a
+deployment, where benign activity is whatever the user happens to be doing, an intruder
+waits as long as it likes, and a sensor is often switched on after the intruder is
+already inside. A model cannot tell which regularities belong to the attack and which to
+the procedure. If a constant of the procedure predicts the label, the model will use it,
+and a held-out test collected by the same procedure will reward it for doing so.
+
+Prior work has found such artifacts in released datasets by inspecting features or by
+removing them from the input~\cite{arp,flood,liu}. To the best of our knowledge, no
+study has collected new host-log data in which a single constant of the procedure is
+changed, which is what it takes to decide whether a model reads the attack or the
+procedure. Public data does not allow it either: of the 37 intrusion datasets we read,
+none varies the wait before the attack or the position of the recording window by design
+(\S\ref{sec:bg-data}).
+
+We therefore built a Windows testbed in which we control the collection procedure, and
+we ask four questions.
+\begin{itemize}
+  \item[\textbf{RQ1}] Which constants of a lab collection procedure do next-action
+        predictors learn?
+  \item[\textbf{RQ2}] Does removing one shortcut remove the others?
+  \item[\textbf{RQ3}] Can the shortcuts be mitigated, and at what cost?
+  \item[\textbf{RQ4}] Do the shortcuts and the mitigations carry over to other
+        architectures?
+\end{itemize}
+
+We trained twelve groups of models (three architectures, four training regimes, ten
+seeds each) and made four test collections of new runs, 736 attempts in all. All but a
+few conditions change one constant at a time. For each collection we fixed the primary comparison,
+its interval and its positive control before any run was recorded.
+
+The answers are as follows. Models learn all three constants (RQ1). With each attack
+family tied to one benign workload, accuracy falls by 21--25 points when the workloads
+are exchanged. With no benign workload at all, delaying the first attack action by seven
+seconds lowers the early-step accuracy of every model group, and takes the models
+designed to ignore background from 99.4--100\% to 27.7--41.3\%. With the implant
+started before recording, models that organize events by process lineage fall to
+23.8--41.3\%. The shortcuts are separate (RQ2): the mitigations that pass the
+background test leave the other two in place, and one mitigation for the wait brings the
+background dependence back. They can be mitigated together (RQ3). Our predictor, \linal, combines
+lineage isolation with window and lead-stretch augmentation and scores 96.3--100\% at a
+20\,s wait
+and 90.0--100\% at 45\,s, at a cost of 0.02 NLL under the usual conditions. Finally,
+three further architectures fall to 9--20\% at waits of 20 and 45\,s, and the
+augmentation alone recovers them only when no background is present (RQ4).
+
+\smallskip\noindent\textbf{Contributions.}
+\begin{itemize}
+  \item We introduce three one-factor tests for collection-procedure shortcuts in
+        host-log models: background exchange, lead delay, and a pre-started implant
+        (\S\ref{sec:tests}).
+  \item We show that all twelve model groups fail at least one test, including the
+        groups that pass background exchange, and that three further architectures fail
+        the lead test (\S\ref{sec:r-bg}--\ref{sec:r-unseen}, \S\ref{sec:r-other}).
+  \item We present \linal\ (Prediction of Runtime Operations from Prior Historical
+        Event Traces), a predictor that combines lineage isolation with window and
+        lead-stretch augmentation, and we measure it and three alternatives
+        on newly collected data under decision rules fixed before collection
+        (\S\ref{sec:r-mit}--\ref{sec:r-cost}).
+  \item We survey 37 public intrusion datasets, find that none supports these tests,
+        and derive recommendations for dataset builders (\S\ref{sec:bg-data},
+        \S\ref{sec:recs}).
+\end{itemize}
+
+The rest of the paper is organized as follows. \S2 gives the task and the state of
+public data. \S3 describes the testbed, the models, the tests and the mitigations.
+\S4 reports results in the order of the research questions. \S5 discusses
+recommendations and limitations, and \S6 covers related work.
+
+% ===========================================================================
+\section{Background}
+
+\subsection{Next-Action Prediction on Host Process Logs}
+
+We consider a monitor that receives Windows Security events 4688 (process creation) and
+4689 (process exit) from an endpoint. At a decision time, the \emph{cutoff}, the monitor
+holds every record it has received so far, the \emph{prefix}. The task is to predict
+which of 18 actions the attacker performs next. The actions are discovery, collection and
+staging steps: enumerating the current user, running processes, services, group
+membership or network configuration, probing a port, discovering files, creating an
+archive, copying files to a staging location, and similar (Table~\ref{tab:actions}). An
+attack run in our tests executes eight actions and yields seven prediction points, one
+before each action from the second on. We call them \emph{boundaries} and call the first
+three the \emph{early} boundaries.
+
+A start record carries a process ID, a parent process ID and a command line. An exit
+record carries a process ID, an image name and an exit status, and we attach the command
+to it only when the matching start was received. Every record has two times: when the event occurred on the endpoint and when the monitor received it. Records
+arrive in batches. Models see only what was received before the cutoff. We report the
+negative log-likelihood (NLL) of the true next action as the primary metric and accuracy
+beside it.
+
+\subsection{Lab Collection of Host-Log Datasets}
+\label{sec:bg-data}
+
+A next-action model needs data in which attack actions are labeled and timed. Such data
+comes from testbeds. To see how testbeds pair attacks with benign activity, we read the
+documentation, and where available the released files, of 37 public intrusion datasets
+(Appendix~\ref{app:survey}). In 15 the pairing is tied: each attack is recorded in a
+single context (12), or each scenario has a background dedicated to it (3). In 3 an
+attack recurs but the difference in background between recurrences is neither designed
+nor documented. In 10 the same attack is recorded under more than one background. Five
+have no background activity, and for 4 we could not tell.
+
+In none of the datasets commonly used to evaluate provenance-based detection (DARPA TC E3
+and E5, OpTC, ATLAS, ATLASv2, the NodLink simulated data, the UNICORN supply-chain sets)
+is an attack recorded under benign activity that was varied on purpose. Deliberate
+variation appears only in recent testbed collections, and those do not support the tests
+in this paper. AIT-LDS and LID-DS record Linux hosts, and either run every attack under
+every background or tie each attack to its own. LMDG has a single benign environment.
+ADS-24 releases an alert index, from which we could not confirm that process lineage is
+complete. PIDSBench, the closest match, collects each benign background on a single day
+and does not state how many times each attack was executed under it. None varies the wait
+before the first attack action or the position of the recording window as a designed
+factor. We therefore run the tests on our own testbed and return to this limitation in
+\S\ref{sec:limits}.
+
+\subsection{Shortcut Learning}
+
+A shortcut is a feature that predicts the label in the training distribution for a reason
+unrelated to the task~\cite{geirhos}. In security, Arp et al.\ list spurious correlations
+and lab-only evaluation among ten recurring pitfalls of learning-based
+systems~\cite{arp}. A shortcut cannot be found by a held-out test drawn from the same
+distribution. It is found by intervention: change the suspected feature while keeping the
+task fixed, and see whether accuracy follows the feature or the task. Our three tests are such interventions on the collection procedure.
+
+% ===========================================================================
+\section{Methodology}
+
+\subsection{Testbed and Data Collection}
+
+\paragraph{Hosts and logging.} The testbed is four virtual machines on one Linux
+server under QEMU/KVM, connected by a virtual bridge without a route to the outside: two
+Windows 11 clients, one Windows Server 2025 domain controller with a synthetic
+directory, and one Kali Linux machine that drives the attack. The victim is one of the
+clients for the \textsc{File} procedures and the domain controller for the
+\textsc{Network} procedures. Security auditing records process creation, with command
+lines, and process termination. A forwarder on the victim subscribes to these events and
+posts them in batches to a receiver on the server. The receiver writes each batch to
+disk with the time it was received, and an input contains only batches stored before the
+cutoff. The recording window opens before the attack is launched. Between runs we clean
+up processes and files and check the fixtures; we do not restore a snapshot.
+
+\paragraph{Attack procedures.} An attack run launches an implant, a PowerShell agent
+that polls the attacker machine over HTTP and executes one allow-listed action at a
+time. A run is a scripted procedure of eight actions drawn from the 18. Procedures
+belong to families. The tests in this paper use two, \textsc{File} and \textsc{Network},
+whose procedures branch on what the attacker finds (a file present or absent; a service
+up or down) and leave a gap of 0.5 or 3\,s between actions. Two branches and two gaps
+give four configurations per family, eight in total. Every test collection runs every
+condition under each of the eight.
+
+The branch first shows at the fourth boundary. The three early targets depend only on
+the family: current user, processes and file discovery in \textsc{File}; network
+configuration, processes and a port probe in \textsc{Network}. The input already holds
+the actions that identify the family, so the early decisions are easy for a model that
+reads the attack. As a reference$^\dagger$, a rule that knows only the boundary number
+and answers with its most frequent label in the training data scores 50.0\% on early
+boundaries and 28.6\% over all seven.
+
+\paragraph{Background workers.} Benign activity is produced by scripted workers that
+loop over administrative commands every 1.2 to 8\,s. We use six: A (\texttt{where},
+\texttt{tasklist}, \texttt{sc}), B (\texttt{dir}, \texttt{certutil}), C (\texttt{sc},
+\texttt{ipconfig}), D (\texttt{powercfg}), E (\texttt{wevtutil}) and F
+(\texttt{tzutil}). A and C share programs with the attack. The implant and workers A to C
+are started through the hypervisor's guest agent, and D to F as scheduled tasks. Workers A and B occur in the base
+training data; B and C occur in the tied training stream described below; D, E and F
+occur in no training data.
+
+\paragraph{Lead.} We call the time from the first received record to the implant's first
+action request the \emph{lead}. Under the usual procedure its median is 2.3\,s in each
+of the four collections. We name delay conditions by their nominal lead;
+Table~\ref{tab:meas} gives the measured values.
+
+\paragraph{Training data.} All models are trained on 603 base runs and on a further
+stream of 64 runs from the two families. The base runs span seven families, including
+\textsc{File} (69 runs) and \textsc{Network} (65) in the same eight configurations, and
+251 of the 603 have no background worker. In the further stream, \textsc{File} runs are
+collected with worker B and \textsc{Network} runs with worker C, 32 each. This stream is
+the tied pairing whose effect we measure.
+
+\subsection{Models}
+\label{sec:models}
+
+\paragraph{Architectures.} We use three architectures. \textsc{Ref} groups records by
+receipt batch, runs a recurrent network over batches, and adds an attention path over
+related processes. \textsc{Gru} and \textsc{Lstm}
+run a recurrent network over the record sequence; \textsc{Lstm} is in the style of
+DeepLog~\cite{deeplog}. Each record is described by its image name, its
+command-line tokens, a hint derived from the command, its type (start or exit), its exit
+status, and whether its start and exit records are linked, with two time values: the time since the
+earliest record in the prefix and the time between its receipt and the cutoff. All
+models also read the time since the last receipt, and \textsc{Ref} reads the gap between
+batches. Durations enter as $\log(1+d)$. Table~\ref{tab:hyper} gives sizes and training
+settings. In an earlier collection we also trained an encoder adapted from BiTA~\cite{bita}, a
+LogBERT-style encoder~\cite{logbert} and an encoder adapted from ORTHRUS~\cite{orthrus};
+we report them for the background test and in \S\ref{sec:r-other}.
+
+\paragraph{Training regimes.} Each architecture is trained in four regimes.
+\begin{itemize}
+  \item \tied: the further stream as collected, each family with its own worker.
+  \item \mixed: the same stream with one run in eight collected under the other
+        family's worker. This is a collection-side mitigation.
+  \item \dropc: \tied\ data, plus a second view of each input from which the worker's
+        records are removed, with cross-entropy on both views and a consistency term
+        between them. Which records belong to the worker is known at training time only.
+  \item \lin\ (lineage isolation): described in \S\ref{sec:mit}.
+\end{itemize}
+Three architectures, four regimes and ten seeds give 120 models. All are trained for
+1{,}346 updates with AdamW and a cosine learning-rate schedule, and the final checkpoint
+is used. Each update draws 32 prefixes from the base runs and 32 from the further stream,
+whose loss has weight 0.25. Evaluation never updates a model.
+
+\subsection{Shortcut Tests}
+\label{sec:tests}
+
+Each test changes one constant of the collection procedure and leaves the attack
+procedures, hosts, receiver and models unchanged. Figure~\ref{fig:tests} shows the three
+tests and Table~\ref{tab:conds} lists the conditions.
+
+\begin{figure}[t]
+\centering
+\includegraphics[width=\columnwidth]{figs/tests.pdf}
+\caption{The three tests. Each row is one run over time. Each test changes one element of
+the usual procedure.}
+\label{fig:tests}
+\end{figure}
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}lll@{}}
+\toprule
+Condition & Worker & Change from usual procedure \\
+\midrule
+\textsc{Matched}   & B / C (as trained) & none \\
+\textsc{Exchanged} & C / B            & pairing exchanged \\
+\textsc{NoWorker}  & none             & worker removed \\
+\textsc{Delay}-$t$ & none / as trained & lead lengthened to $t$\,s \\
+\textsc{PreStart}  & none / as trained & implant started first \\
+\textsc{Unseen}    & D, D+E, F        & worker, launch path and lead \\
+\bottomrule
+\end{tabular}
+\caption{Test conditions. Each is collected under all eight configurations.}
+\label{tab:conds}
+\end{table}
+
+\subsubsection{Background Exchange}
+A model trained on \tied\ data is tested with the pairing as trained (\textsc{Matched}),
+with the two workers exchanged (\textsc{Exchanged}), and with no worker
+(\textsc{NoWorker}). The attack is the same in all three. A model that reads the attack
+scores the same in all three, and a model that reads the worker does not.
+
+\subsubsection{Lead Delay}
+The executor sleeps on the host between launching the implant and sending the first
+action request. No command is issued on the guest during the sleep, and no worker is
+needed. We use leads of about 4.0, 5.8, 9.5, 20 and 45\,s against the usual 2.3\,s. The
+implant's start record still arrives at the usual time, and only the interval
+between that record and the first action grows.
+
+\subsubsection{Pre-Started Implant}
+The implant is launched before the recording begins. Its start record is therefore
+outside the recording window, and everything after it is recorded as usual.
+
+\subsection{Mitigations}
+\label{sec:mit}
+
+\subsubsection{Lineage Isolation}
+\lin\ partitions the prefix into bundles of records connected by observed process ID and
+parent process ID. A shared encoder (\textsc{Ref}, \textsc{Gru} or \textsc{Lstm})
+encodes each bundle, a softmax selector weights the bundles, and the prediction is made
+from the weighted encoding. During training an auxiliary loss teaches the selector which
+bundle descends from the implant. At inference the model receives no such label. Worker
+records fall in other bundles, which the selector learns to give little weight. For
+\textsc{Ref}, \lin\ also drops the attention path, which would connect bundles.
+
+\subsubsection{Window Augmentation and Lineage Re-Linking}
+Two weaknesses of \lin\ come from the recording window. If the implant's start record is
+missing, its children have no observed parent and fall into separate bundles. And a model
+trained only on windows that open at the same point relative to the attack has no reason
+to behave well on other windows.
+
+\emph{Re-linking} merges bundles that share the same unobserved parent process ID,
+provided each merged fragment contains at most two started processes. The bound matters.
+With no bound, the implant's bundle and the worker's bundle were merged in all 448
+training rows of the tied stream, because both descend from the same unobserved
+launcher. With the bound, no training row that we could audit mixed the two.
+
+\emph{Window augmentation} transforms training inputs. With probability 0.5 it removes
+every record received in an initial interval, whose length is uniform between zero and
+the smaller of 3\,s and the lead. Independently, with probability 0.5 it removes the
+implant's start record. We call \lin\ trained with both changes \lina.
+
+\subsubsection{Saturating Clock}
+\linas\ is \lina\ with a changed representation of time. The value that measures time
+since the earliest record in the prefix is removed. Every remaining duration $d$ enters
+as $\log(1+\min(d,\tau))$ with $\tau=1$\,s, so that durations
+above one second become equal. We fixed $\tau$ from training data alone, as the largest
+candidate below the smallest age of the implant's start record at the first boundary
+(1.28\,s). A real wait can still change which records arrive and in what batches. As a control, \linaz\ is \lina\ with
+every time value set to zero.
+
+\lina, \linas\ and \linaz\ are trained from scratch for \textsc{Gru} and \textsc{Lstm}
+with ten seeds each (60 models). \lina\ and \linas\ share augmentation draws.
+
+\subsubsection{Lead-Stretch Augmentation}
+Window augmentation only removes records, so it shortens waits and never lengthens one.
+\linal, our final predictor, is \lina\ with the original clock and one more
+transformation, applied after the others. With probability
+0.5, every record received after the first action request, and the cutoff, are moved
+later by $\delta$ seconds, with $\delta$ drawn log-uniformly between 0.1 and 30\,s. This
+opens a wait that contains no records. As a variant, \linalg\ uses the same
+augmentation, replaces the time-since-earliest-record value by the gap to the
+preceding record of the same bundle, and caps this gap and the time since receipt at
+5\,s. Both are trained from scratch
+for \textsc{Gru} and \textsc{Lstm} with ten seeds each (40 models). Training one \linal\
+model takes 1.8 to 1.9 hours on two CPU threads.
+
+\subsection{Evaluation Protocol}
+\label{sec:protocol}
+
+\paragraph{Collections.} We made four test collections, each of new runs
+(Table~\ref{tab:coll}). Runs that failed an eligibility check fixed in advance were
+excluded and not replaced.
+
+\begin{table}[t]
+\centering\small\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llrr@{}}
+\toprule
+ & Conditions & Attempts & Eligible \\
+\midrule
+C1 & \textsc{Matched}, \textsc{Exchanged}, & 224 & 217 \\
+   & \textsc{NoWorker}, \textsc{Unseen} (3), A+D & & \\
+C2 & usual, \textsc{Delay}-5.8, -9.5, \textsc{PreStart}; & 128 & 127 \\
+   & each with and without worker & & \\
+C3 & usual, \textsc{Delay}-4, -9.5, -20, \textsc{PreStart}; & 160 & 157 \\
+   & each with and without worker & & \\
+C4 & usual, \textsc{Delay}-4, -20, -45, \textsc{PreStart}, & 224 & 218 \\
+   & \textsc{PreStart} at 20\,s; with and without & & \\
+   & worker; \textsc{Exchanged} at 2.3 and 20\,s & & \\
+\bottomrule
+\end{tabular}
+\caption{Test collections. C1 has four runs per condition and configuration; the others
+have two.}
+\label{tab:coll}
+\end{table}
+
+\paragraph{Decision rules.} For each collection we fixed, before any run was collected,
+the primary contrast, the interval, the minimum number of eligible runs, a positive
+control, and the wording each outcome would permit. Model checkpoints were hashed before
+collection. Predicted probabilities were stored and hashed before labels were attached.
+Appendix~\ref{app:rules} gives the rules.
+
+\paragraph{Aggregation and intervals.} NLL is averaged over boundaries within a run,
+then over runs within a condition and configuration, then over the four configurations
+of a family, then over the two families, then over seeds. A primary contrast is decided
+only when two intervals agree: a percentile bootstrap that resamples configurations
+within family with seeds held fixed (100{,}000 draws), and a protective $t$ interval
+with configurations held fixed. With three primary contrasts the level is 98.333\%; with
+two, 97.5\%. Contrasts we call \emph{auxiliary} were specified in advance and are
+reported with 95\% intervals and no verdict. Results marked $\dagger$ are exploratory: the analysis was designed after a
+result was seen, or it re-scores runs that had been scored before.
+
+\paragraph{Order of the experiments.} The collections were designed in sequence, each
+after the sealed result of the one before. Rules and models for each were fixed before
+its data was collected, and data from an earlier collection was used only for
+development in a later one. Appendix~\ref{app:rules} lists the technical repairs made
+along the way and whether each came before or after scoring. The four collections are one connected study in one lab.
+
+\subsection{Ethical Considerations}
+Attacks ran only against our own virtual machines on an isolated virtual network, with
+standard administrative commands and synthetic files and accounts. The Ethical
+Considerations appendix gives details.
+
+% ===========================================================================
+\section{Results}
+
+\subsection{Background Shortcut}
+\label{sec:r-bg}
+
+Models trained on the tied pairing read the worker. Table~\ref{tab:bg} gives accuracy
+over all seven boundaries in collection C1. Under
+\tied\ training all three architectures are near the ceiling on \textsc{Matched} and
+lose 21--25 points on \textsc{Exchanged}. The positive control fixed for this collection,
+\textsc{Exchanged} minus \textsc{Matched} NLL for \tied, has 95\% intervals of
+$[0.52, 0.69]$, $[1.06, 1.28]$ and $[0.69, 1.07]$ for \textsc{Ref}, \textsc{Gru} and
+\textsc{Lstm}. In an earlier collection six architectures showed the same pattern:
+98.3--99.0\% matched and 73.9--78.2\% exchanged.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}llrrr@{}}
+\toprule
+Arch. & Regime & \textsc{Matched} & \textsc{Exchanged} & \textsc{NoWorker} \\
+\midrule
+\textsc{Ref}  & \tied  & 99.4 & 78.2 & 80.4 \\
+              & \mixed & 99.4 & 97.6 & 86.5 \\
+              & \dropc & 99.2 & 94.9 & 93.8 \\
+              & \lin   & 95.1 & 98.4 & 98.4 \\
+\textsc{Gru}  & \tied  & 99.3 & 74.1 & 87.5 \\
+              & \mixed & 99.6 & 97.3 & 91.3 \\
+              & \dropc & 99.3 & 94.6 & 95.2 \\
+              & \lin   & 94.7 & 99.0 & 99.2 \\
+\textsc{Lstm} & \tied  & 99.3 & 78.3 & 91.5 \\
+              & \mixed & 99.3 & 96.9 & 93.2 \\
+              & \dropc & 99.2 & 95.1 & 97.7 \\
+              & \lin   & 93.8 & 98.8 & 98.8 \\
+\bottomrule
+\end{tabular}
+\caption{Background exchange (C1). Accuracy in \% over all boundaries, mean of ten
+seeds. The lower \textsc{Matched} values of \lin\ come from two runs without a start
+record (\S\ref{sec:r-start}).}
+\label{tab:bg}
+\end{table}
+
+All three mitigations remove most of the loss on \textsc{Exchanged}. They differ on
+\textsc{NoWorker}. Collecting one run in eight under the other worker (\mixed) restores
+\textsc{Exchanged} to 96.9--97.6\% but leaves \textsc{NoWorker} at 86.5--93.2\%, and at
+the first boundary these models are right in only 19--60\% of rows without a worker. These models learned to expect some worker, although 251 of their 603 base runs
+have none. \lin\ scores
+98.4--99.2\% on both.
+
+\textbf{Takeaway.} A tied pairing is a shortcut for every architecture (RQ1). Mixing
+workers at collection time repairs the exchange and leaves the no-worker case broken.
+Lineage isolation repairs both.
+
+\subsection{Lead-Time Shortcut}
+\label{sec:r-lead}
+
+Every model we trained depends on the lead. Collection C2 lengthened the lead by host
+sleep, with and without a worker. The primary
+contrast, fixed in advance, was the NLL of \lin\ on early boundaries at a lead of
+9.5\,s minus that at the usual lead, without a worker. The effect was declared in 3 of 3
+architectures (Table~\ref{tab:lead}). At 9.5\,s \lin\ scores 27.7--41.3\%, below the
+50.0\% of the rule that knows only the boundary number.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{4pt}\begin{tabular}{@{}lrlrrr@{}}
+\toprule
+ & & & \multicolumn{3}{c}{Accuracy (\%) at lead} \\
+\cmidrule(l){4-6}
+Arch. & $\Delta$NLL & 98.333\% interval & 2.3\,s & 5.8\,s & 9.5\,s \\
+\midrule
+\textsc{Ref}  & 3.28 & $[3.03, 3.54]$ & 99.4 & 45.4 & 27.7 \\
+\textsc{Gru}  & 2.73 & $[2.45, 3.07]$ & 100.0 & 59.8 & 41.0 \\
+\textsc{Lstm} & 2.78 & $[2.49, 3.07]$ & 99.4 & 64.8 & 41.3 \\
+\bottomrule
+\end{tabular}
+\caption{Lead delay without a worker (C2), \lin, early boundaries. The protective
+intervals are $[2.90, 3.66]$, $[2.29, 3.16]$ and $[2.54, 3.02]$.}
+\label{tab:lead}
+\end{table}
+
+The effect is not specific to \lin. At 9.5\,s the accuracy of every one of the twelve
+model groups is lower than at the usual lead, with and without a worker. The nine other
+groups reach 17.7--34.0\% without a worker (Table~\ref{tab:twelve}). The effect grows with the lead. Collection C3
+repeated the test with new runs and a longer range: for \lin\ without a worker
+(\textsc{Gru} / \textsc{Lstm}), early accuracy is 78.8 / 80.2\% at 4\,s, 36.9 / 39.4\%
+at 9.5\,s and 25.2 / 32.5\% at 20\,s.
+
+\textbf{Takeaway.} The wait before the first action is a shortcut for all twelve model
+groups, including those that pass the background test (RQ1, RQ2).
+
+\subsection{Missing Start Record}
+\label{sec:r-start}
+
+Lineage-based models need the implant's start record. With the implant started before
+recording (C2, auxiliary contrast), early accuracy of
+\lin\ is 30.8 / 41.3 / 23.8\% without a worker and 39.6 / 40.6 / 23.8\% with the trained
+worker (\textsc{Ref} / \textsc{Gru} / \textsc{Lstm}). C3 repeats this: 39.2--40.0\% for
+\textsc{Gru} and 22.9--26.0\% for \textsc{Lstm}.
+
+The other regimes degrade less here. With the trained worker, \tied, \mixed\ and \dropc\
+keep 69.4--85.0\% (43.8--79.4\% without a worker). Lineage isolation removed the
+dependence on the worker and added a dependence on seeing the root of the lineage.
+
+We first met this failure by accident. In C1, two of 32 \textsc{Matched} runs did not
+receive the implant's start record. \lin\ scored 98.8--99.2\% on the 30 runs with the
+record and 19.3--33.6\% on the two without, although its selector still chose a fragment
+descending from the implant in 91.4--95.7\% of those rows$^\dagger$.
+
+\textbf{Takeaway.} Lineage isolation trades the background shortcut for a dependence on
+the start record (RQ1, RQ2).
+
+\subsection{Unseen Background Workers}
+\label{sec:r-unseen}
+
+No training regime keeps its accuracy under workers it has not seen. Collection C1
+tested workers D, E and F, which occur in no training data. The
+primary contrast was the NLL of \lin\ minus that of \mixed\ over the three
+\textsc{Unseen} conditions. \lin\ was better in 2 of 3 architectures
+(Table~\ref{tab:unseen}). For \textsc{Ref} it was worse, with the two families
+disagreeing in sign ($+0.46$ and $-0.26$). When seeds are resampled together with
+configurations, the \textsc{Gru} interval includes zero.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{4pt}\begin{tabular}{@{}lrlrrr@{}}
+\toprule
+ & & & \multicolumn{3}{c}{Accuracy (\%)} \\
+\cmidrule(l){4-6}
+Arch. & $\Delta$NLL & 98.333\% interval & \mixed & \lin & \lin \\
+      &             &                   & unseen & unseen & matched \\
+\midrule
+\textsc{Ref}  & $+0.10$ & $[+0.07, +0.14]$ & 74.0 & 72.0 & 95.1 \\
+\textsc{Gru}  & $-0.73$ & $[-0.83, -0.64]$ & 70.6 & 74.1 & 94.7 \\
+\textsc{Lstm} & $-1.14$ & $[-1.24, -1.03]$ & 64.7 & 75.6 & 93.8 \\
+\bottomrule
+\end{tabular}
+\caption{Unseen workers (C1), all boundaries. Negative $\Delta$ favors \lin.}
+\label{tab:unseen}
+\end{table}
+
+The larger result is in the accuracy columns: no regime retained its accuracy. \lin\ is
+18--23 points below its \textsc{Matched} score, and \mixed\ falls further.
+
+This drop is not explained by the workers being new. The \textsc{Unseen} conditions
+differ from \textsc{Matched} in three ways at once: the worker, the path by which it is
+launched, and, as a consequence, the lead (medians of 5.8, 9.5 and 5.9\,s against 2.3).
+The errors are confined to the start of the run: first-boundary accuracy of \lin\ is
+26.7--40.5\% and fifth-boundary accuracy 95.9--99.9\%. A common early error is to predict
+the action that comes one step later in the procedure$^\dagger$. Deleting every worker
+record from the input does not restore accuracy$^\dagger$. And the C2 result shows that
+a lead of this size, with no worker at all, produces a drop of this size. The C1 drop is mostly a lead effect, and \S\ref{sec:r-mit} confirms it.
+
+\textbf{Takeaway.} Passing the background exchange says nothing about the other
+constants (RQ2). \lin\ scores near the ceiling on that test and loses 18--23 points when
+the lead changes with the worker.
+
+\subsection{Mitigation Effectiveness}
+\label{sec:r-mit}
+
+Each shortcut can be mitigated, and one model combines the fixes. Collection C3
+evaluated \lina, \linas\ and \linaz\ against \lin. The primary contrast
+was the early-boundary NLL of \linas\ minus that of \lin\ over leads of 4 and 20\,s, with
+and without a worker. A second family fixed the same contrast for the pre-started
+implant. Both passed in 2 of 2 architectures (Table~\ref{tab:mitv}), with \linas\ ahead
+in 10 of 10 seeds each. The positive control, \lin\ at a delayed lead minus \lin\ at the
+usual lead, held at both leads.
+
+\begin{table}[t]
+\centering\small
+\begin{tabular}{@{}llrl@{}}
+\toprule
+Arch. & Family & $\Delta$NLL & 97.5\% interval \\
+\midrule
+\textsc{Gru}  & delay     & $-2.14$ & $[-2.22, -2.07]$ \\
+              & pre-start & $-2.62$ & $[-2.72, -2.52]$ \\
+\textsc{Lstm} & delay     & $-2.24$ & $[-2.33, -2.14]$ \\
+              & pre-start & $-5.91$ & $[-6.17, -5.61]$ \\
+\bottomrule
+\end{tabular}
+\caption{\linas\ minus \lin\ (C3), early boundaries. The protective intervals also
+exclude zero.}
+\label{tab:mitv}
+\end{table}
+
+\begin{table*}[t]
+\centering\small
+\begin{tabular}{@{}llrrrrrrrr@{}}
+\toprule
+ & & \multicolumn{4}{c}{\textsc{Gru}} & \multicolumn{4}{c}{\textsc{Lstm}} \\
+\cmidrule(lr){3-6}\cmidrule(l){7-10}
+Condition & Worker & \lin & \lina & \linas & \linaz & \lin & \lina & \linas & \linaz \\
+\midrule
+Usual lead (2.3\,s) & none    & 100.0 & 100.0 & 85.0 & 57.9 & 99.4 & 100.0 & 85.0 & 58.3 \\
+                    & trained & 100.0 & 100.0 & 99.4 & 83.3 & 100.0 & 100.0 & 98.3 & 83.3 \\
+\textsc{Delay}-4    & none    & 78.8 & 97.3 & 87.5 & 59.4 & 80.2 & 100.0 & 87.3 & 60.4 \\
+                    & trained & 71.7 & 83.3 & 79.2 & 72.9 & 66.9 & 75.6 & 80.2 & 74.0 \\
+\textsc{Delay}-9.5  & none    & 36.9 & 62.5 & 83.1 & 59.0 & 39.4 & 92.1 & 83.1 & 60.2 \\
+                    & trained & 48.5 & 73.8 & 82.3 & 81.5 & 48.3 & 91.0 & 86.0 & 81.5 \\
+\textsc{Delay}-20   & none    & 25.2 & 49.6 & 85.4 & 61.5 & 32.5 & 78.8 & 85.4 & 62.5 \\
+                    & trained & 30.4 & 50.2 & 89.2 & 80.8 & 38.1 & 70.4 & 90.0 & 80.6 \\
+\textsc{PreStart}   & none    & 39.2 & 95.6 & 79.6 & 46.3 & 26.0 & 94.6 & 76.5 & 43.3 \\
+                    & trained & 40.0 & 97.9 & 88.5 & 79.2 & 22.9 & 97.9 & 90.0 & 79.6 \\
+\bottomrule
+\end{tabular}
+\caption{Mitigations (C3). Early-boundary accuracy in \%, mean of ten seeds. \lin:
+lineage isolation. \lina: with window augmentation and re-linking. \linas: with the
+saturating clock as well. \linaz: \lina\ with time removed.}
+\label{tab:mit}
+\end{table*}
+
+Table~\ref{tab:mit} gives accuracy for all four models in every condition. Three things
+are visible.
+
+\emph{The missing start record is handled by augmentation and re-linking.} \lina\ scores
+94.6--97.9\% with a pre-started implant, against 22.9--40.0\% for \lin. This comparison was not among the contrasts fixed in advance$^\dagger$.
+
+\emph{Long leads are handled by the clock.} \linas\ stays between 82\% and 90\% at 9.5
+and 20\,s. \lina, which keeps the original time values, is strong at 4\,s without a
+worker and falls with the lead, to 49.6--50.2\% for \textsc{Gru} and 70.4--78.8\% for
+\textsc{Lstm} at 20\,s. The augmentation shortens windows and never lengthens a wait, so
+\lina\ has not seen a long lead. The saturating clock does not need to have seen one.
+
+\emph{Removing time is not a substitute.} \linaz\ is below \linas\ in every delayed
+condition (auxiliary contrast over 4 and 20\,s: $-0.37$ and $-0.41$ NLL, 95\% intervals
+below zero) and is poor even at the usual lead. A coarse sense of elapsed time is enough for the task.
+
+Re-scoring the C1 runs with these models$^\dagger$ agrees with the reading of \S\ref{sec:r-unseen}: on the \textsc{Unseen} conditions,
+accuracy over all boundaries rises from 67.6--79.5\% for \lin\ to 91.6--93.5\% for
+\linas.
+
+\paragraph{Lead-stretch augmentation.} Collection C4 evaluated \linal\ and \linalg\
+against the frozen \lin, \lina\ and \linas. The primary contrast was the early-boundary
+NLL of \linal\ minus that of \lina\ at a 20\,s lead, with and without a worker. It
+passed in 2 of 2 architectures: $-2.07$ $[-2.13, -1.99]$ for \textsc{Gru} and $-0.63$
+$[-0.69, -0.58]$ for \textsc{Lstm} (97.5\% intervals; the protective intervals,
+$[-2.27, -1.88]$ and $[-0.69, -0.57]$, agree). The positive control, \lina\ at 20\,s
+minus \lina\ at the usual lead, held in both ($+2.16$ $[2.08, 2.22]$ and $+0.69$
+$[0.63, 0.73]$). Table~\ref{tab:c4} gives accuracy and Figure~\ref{fig:lead} plots it
+against the lead.
+
+\begin{figure*}[t]
+\centering
+\includegraphics[width=\textwidth]{figs/lead.pdf}
+\caption{Early-boundary accuracy against the measured lead (C4), mean of ten seeds. Bars
+are 95\% intervals over configurations$^\dagger$. The dotted horizontal line is the rule
+that knows only the boundary number (50.0\%).}
+\label{fig:lead}
+\end{figure*}
+
+\begin{table*}[t]
+\centering\small
+\setlength{\tabcolsep}{4pt}\begin{tabular}{@{}llrrrrrrrrrr@{}}
+\toprule
+ & & \multicolumn{5}{c}{\textsc{Gru}} & \multicolumn{5}{c}{\textsc{Lstm}} \\
+\cmidrule(lr){3-7}\cmidrule(l){8-12}
+Condition & Worker & \lin & \lina & \linas & \linal & \linalg & \lin & \lina & \linas & \linal & \linalg \\
+\midrule
+Usual lead (2.3\,s) & none      & 100.0 & 100.0 & 86.9 & 100.0 & 100.0 & 99.4 & 100.0 & 86.3 & 100.0 & 98.3 \\
+                    & trained   & 100.0 & 100.0 & 99.6 & 100.0 & 100.0 & 100.0 & 100.0 & 100.0 & 100.0 & 100.0 \\
+                    & exchanged & 100.0 & 98.8 & 83.8 & 99.6 & 97.3 & 99.0 & 100.0 & 83.3 & 100.0 & 98.3 \\
+\textsc{Delay}-4    & none      & 80.6 & 97.1 & 85.8 & 98.8 & 99.2 & 80.6 & 99.8 & 85.6 & 98.5 & 97.1 \\
+                    & trained   & 71.9 & 79.0 & 66.9 & 83.3 & 80.8 & 65.2 & 64.2 & 69.2 & 80.6 & 85.4 \\
+\textsc{Delay}-20   & none      & 26.5 & 49.2 & 86.9 & 96.3 & 100.0 & 33.1 & 78.3 & 86.3 & 100.0 & 98.3 \\
+                    & trained   & 31.3 & 51.5 & 94.6 & 100.0 & 100.0 & 39.8 & 71.9 & 97.1 & 100.0 & 100.0 \\
+                    & exchanged & 22.1 & 46.0 & 80.8 & 89.8 & 95.2 & 31.3 & 80.4 & 82.3 & 97.3 & 95.8 \\
+\textsc{Delay}-45   & none      & 17.3 & 35.8 & 84.8 & 90.0 & 98.1 & 24.8 & 68.5 & 85.0 & 97.9 & 97.9 \\
+                    & trained   & 22.3 & 36.0 & 97.1 & 100.0 & 100.0 & 28.8 & 61.7 & 98.5 & 100.0 & 100.0 \\
+\textsc{PreStart}   & none      & 38.5 & 94.8 & 80.4 & 92.3 & 93.3 & 23.3 & 93.8 & 79.0 & 93.5 & 94.0 \\
+                    & trained   & 39.2 & 97.3 & 85.8 & 97.1 & 96.3 & 23.8 & 97.9 & 88.5 & 97.3 & 96.7 \\
+\textsc{PreStart}, 20\,s & none & 18.3 & 55.2 & 80.8 & 94.2 & 96.3 & 19.2 & 80.4 & 78.8 & 97.5 & 95.8 \\
+                    & trained   & 25.4 & 53.3 & 86.0 & 94.2 & 88.8 & 24.2 & 72.7 & 87.1 & 95.8 & 91.0 \\
+\bottomrule
+\end{tabular}
+\caption{Lead-stretch augmentation (C4). Early-boundary accuracy in \%, mean of ten
+seeds. \linal: \lina\ trained with randomly stretched waits. \linalg: the same with a
+gap-form clock. \lin, \lina\ and \linas\ are the models of Table~\ref{tab:mit}, scored on
+the new runs.}
+\label{tab:c4}
+\end{table*}
+
+At a 20\,s lead \linal\ scores 96.3--100\%, where \lina\ has 49.2--78.3\% and \lin\
+26.5--39.8\%. With the workers exchanged as well, it scores 89.8--97.3\%. At 45\,s, longer than any wait inserted in training, it scores
+90.0--100\%. It does not show the two costs of the clock. At the usual lead it is at
+100\% with and without a worker, and with the workers exchanged it scores 99.6--100\%,
+where \linas\ has 83.3--83.8\%. With a pre-started implant it scores 92.3--97.3\%, and
+94.2--97.5\% when the pre-start is combined with a 20\,s lead. \linalg\ is close to
+\linal\ in most rows. At 45\,s its NLL is lower than that of \linal\ by 0.063
+$[0.042, 0.082]$ for \textsc{Gru} and 0.014 $[0.006, 0.021]$ for \textsc{Lstm}
+(auxiliary, 95\%), which is 4.1 accuracy points for \textsc{Gru} and none for
+\textsc{Lstm}; with the workers exchanged at the usual lead it is behind \linal.
+
+One row stays low for every model: with the trained worker and a 4\,s lead, \linal\
+scores 80.6--83.3\%. The loss sits in one decision$^\dagger$. Of the 147 early errors of
+\linal\ in this condition, summed over both architectures and all seeds, 119 predict
+service enumeration where the \textsc{File} procedure goes on to file discovery, at the
+third boundary. In C3 the same decision accounts for 71 of 76 errors. The selector is not
+at fault: it puts more than 99.9\% of its weight on the implant's bundles in these rows.
+On the \textsc{Network} procedures \linal\ scores above 99\% here. We could not identify
+what about a 4\,s wait triggers the error.
+
+Re-scoring the C1 runs$^\dagger$, \linal\ reaches 97.4--99.9\% over all
+boundaries on the \textsc{Unseen} conditions, against 67.6--79.5\% for \lin. A model
+that has never seen workers D, E or F, but has seen stretched waits, recovers nearly all
+of the drop of \S\ref{sec:r-unseen}.
+
+\textbf{Takeaway.} Lineage isolation with window and lead-stretch augmentation scores
+above 89\% in every condition of Table~\ref{tab:c4} except the 4\,s wait with the
+trained worker, up to a 45\,s wait (RQ3).
+
+\subsection{Mitigation Cost}
+\label{sec:r-cost}
+
+\paragraph{Cost at the usual lead.} Over all boundaries in the usual conditions, \linas\
+is worse than \lin\ by 0.12 and 0.11 NLL (95\% intervals $[0.09, 0.15]$ and
+$[0.09, 0.14]$), about five accuracy points. Under the wording rule we fixed in advance
+this is too large to call small.
+
+\paragraph{Retention.} \linas\ under delay is still below \linas\ at the usual lead, by
+0.10--0.22 NLL on early boundaries. Averaged over the two worker settings its accuracy is
+82.7--87.7\% across delays, against 91.7--92.2\% at the usual lead. With the trained worker
+present, a 4\,s lead lowers all four models.
+
+\paragraph{Where the clock is not needed, it hurts.} At the usual lead, at 4\,s without
+a worker, and with a pre-started implant, \lina\ is at least as good as every other
+model. Adding the clock costs 0.22 NLL and 13 points in the pre-start conditions.
+
+\paragraph{Background dependence returns.} The loss of \linas\ at the usual lead is
+concentrated in one place. Without a worker it is right in 85\% of early rows; with the
+trained worker, in 98--99\%. Most of the difference is one decision in the \textsc{File}
+family at the third boundary, where \linas\ predicts service enumeration in place of
+file discovery when no worker is present$^\dagger$. Re-scoring C1 shows the
+consequence: with the workers exchanged, early accuracy of \linas\ is 80.4--80.9\%, where
+\lin\ and \lina\ have 98.2--99.8\%$^\dagger$. Deprived of exact time, the
+model leans on the paired worker again, at least for this decision. C4 shows the same
+on new runs: with the workers exchanged at the usual lead, \linas\ scores 83.3--83.8\%
+and every other model at least 97.3\% (Table~\ref{tab:c4}). Closing one shortcut
+reopened part of another.
+
+\paragraph{Cost of lead-stretch augmentation.} For C4 we fixed non-inferiority checks of
+\linal\ against \lina, each requiring both an NLL difference with 95\% upper bound at
+most $+0.050$ and an accuracy difference with 95\% lower bound at least $-3$ points.
+Under the usual conditions, over all boundaries, both architectures meet it: $+0.021$
+$[0.019, 0.024]$ NLL for \textsc{Gru} and $+0.023$ $[0.020, 0.026]$ for \textsc{Lstm},
+with accuracy differences within $0.4$ points. With a pre-started implant, on early
+boundaries, \textsc{Lstm} meets it ($-0.016$ $[-0.082, +0.031]$ NLL; $-0.4$
+$[-2.4, +1.7]$ points) and \textsc{Gru} does not: its NLL difference is $-0.041$
+$[-0.186, +0.045]$, but the lower bound of its accuracy difference, $-1.4$
+$[-3.02, +0.4]$ points, is just outside the margin. Three of four checks are met. The fourth is missed by 0.02
+accuracy points on its interval bound, with a point estimate of $-1.4$ points and an NLL
+difference that favors \linal. The usual-lead check is over all boundaries; on early boundaries
+without a worker the NLL of \linal\ is higher than that of \lina\ by 0.07, at equal
+accuracy.
+
+\paragraph{Retention under delay.} We also fixed, per lead, when \linal\ under delay
+may be called level with \linal\ at the usual lead, using the same two margins on early
+boundaries. \textsc{Lstm} meets them at 20\,s ($+0.002$ $[-0.008, +0.013]$ NLL, no
+accuracy change) and at 45\,s ($+0.033$ $[0.021, 0.044]$; $-1.0$ points). \textsc{Gru}
+misses at 20\,s by 0.001 on the NLL bound ($+0.051$ against $+0.050$), with accuracy
+1.9 points below the usual lead, and at 45\,s the NLL difference is $+0.104$ with
+accuracy 5.0 points lower. At 4\,s neither architecture meets
+them ($+0.25$ and $+0.22$ NLL; $-9.0$ and $-10.4$ points), which is the low row of
+Table~\ref{tab:c4}.
+
+\paragraph{Summary.} Among the models of Table~\ref{tab:mit} none is best in every row:
+\lina\ is ahead when leads are short and \linas\ when they are long. \linal\ removes
+most of that trade-off (Table~\ref{tab:c4}): it is at or near the best in most rows,
+with a loss under the usual conditions that stays inside our margin. Where waits can be
+stretched in training, the clock change is not needed. We keep it in the paper as the
+case in which a fix for one shortcut reopened another.
+
+\textbf{Takeaway.} The saturating clock costs five points and reopens the background
+shortcut. Lead-stretch augmentation costs 0.02 NLL at the usual lead (RQ3).
+
+\subsection{Other Architectures}
+\label{sec:r-other}
+
+The lead shortcut is not particular to our architectures, and in the models we retrained
+the augmentation alone did not hold up under background. We scored the LogBERT-style, ORTHRUS-adapted and
+BiTA-adapted models of \S\ref{sec:models} on the C2--C4 runs, and trained the first two
+again with the augmentations of \linal\ but without lineage isolation (ten seeds each).
+The models are our adaptations of those designs to this task. Table~\ref{tab:other}
+gives the C4 values$^\dagger$.
+
+\begin{table}[t]
+\centering\small
+\setlength{\tabcolsep}{3.5pt}
+\begin{tabular}{@{}llrrrrrr@{}}
+\toprule
+ & & \multicolumn{2}{c}{LogBERT} & \multicolumn{2}{c}{ORTHRUS} & BiTA & \linal \\
+\cmidrule(lr){3-4}\cmidrule(lr){5-6}
+Condition & Worker & \tied & +aug & \tied & +aug & \tied & \\
+\midrule
+Usual     & none    & 66.0 & 86.5 & 78.3 & 91.9 & 65.8 & 100 \\
+          & trained & 100  & 100  & 100  & 100  & 100  & 100 \\
+          & exch.   & 69.8 & 67.9 & 60.4 & 70.6 & 72.5 & 99.6--100 \\
+20\,s     & none    & 17.5 & 87.5 & 20.0 & 85.8 & 19.4 & 96.3--100 \\
+          & trained & 19.4 & 39.6 & 27.1 & 64.4 & 32.3 & 100 \\
+45\,s     & none    & 15.6 & 82.3 &  9.0 & 83.8 & 11.5 & 90.0--97.9 \\
+          & trained & 13.3 & 21.5 & 18.8 & 53.8 & 20.0 & 100 \\
+Pre-start & none    & 53.1 & 89.4 & 72.7 & 90.0 & 61.0 & 92.3--93.5 \\
+\bottomrule
+\end{tabular}
+\caption{Other architectures on the C4 runs$^\dagger$. Early-boundary
+accuracy in \%. \tied: as trained for \S\ref{sec:r-bg}. +aug: retrained with window
+and lead-stretch augmentation, no lineage isolation. Last
+column: range over \textsc{Gru} and \textsc{Lstm}.}
+\label{tab:other}
+\end{table}
+
+Two things follow. First, all three other models fall to 9--20\% at 20 and 45\,s without a worker. Second, the
+augmentation transfers only in part. Without a worker it brings both retrained models to
+82--88\% under delay. With the trained worker present they stay at 21--64\%, and with
+the workers exchanged at 68--71\%. This is the pattern one expects from models that have
+no means to separate the worker's records from the attack's. \linal\ has both parts: lineage
+isolation for the worker and stretched waits for the lead.
+
+\textbf{Takeaway.} The lead shortcut holds across six architectures. Stretched waits
+transfer to other models only where no background is present (RQ4).
+
+% ===========================================================================
+\section{Discussion}
+
+\subsection{Recommendations for Dataset Builders and Evaluators}
+\label{sec:recs}
+
+\paragraph{Vary what the procedure holds constant.} Each shortcut we found corresponds to
+a line of the collection script that never changed. Record each attack under more than
+one benign workload, and under none. Randomize the wait between the start of recording
+and the first attack action over a range wider than any single run needs. Start the
+recording after the implant in some runs.
+
+\paragraph{Test one factor at a time.} Our evaluation on unseen workers changed three
+things at once, and we would have attributed its result to the wrong one had a test that
+changed only the lead not reproduced it. A condition that differs from training in
+several ways shows that something is wrong but not what.
+
+\paragraph{Include a condition with no background.} The no-worker condition was the most
+informative single addition. It tells apart a model that ignores the background and a model that has seen several
+backgrounds.
+
+\paragraph{Re-run earlier tests after each fix.} The saturating clock passed the test it
+was built for and brought back a dependence that an earlier fix had removed. Every mitigation should be scored on every test.
+
+\paragraph{Report early predictions separately.} The lead and start-record shortcuts act
+on the first few predictions, where evidence about the attack is thinnest and the
+regularities of the procedure are the strongest signal. Accuracy averaged over a whole
+run hides this, and early predictions are the ones a defender most wants.
+
+\subsection{Limitations}
+\label{sec:limits}
+
+\paragraph{One lab.} Every result comes from one testbed, one executor, scripted attack
+procedures and scripted benign workers. We have not run the tests on public data,
+because none of the datasets we read varies these factors (\S\ref{sec:bg-data}), and we have not
+tested human-driven attacks or real user activity. Our claim is that models learn such constants when they are present and that held-out
+tests miss it.
+
+\paragraph{Familiar attacks.} The eight test configurations also occur in the training
+data, and the early targets depend on the family alone. The tests hold the attack fixed
+on purpose, so that a change in accuracy can only come from the procedure. They say
+nothing about attacks a model has not seen.
+
+\paragraph{The usual lead is ours.} The 2.3\,s lead is a property of our executor, and
+our own eligibility rule excluded runs whose lead drifted. Every scripted collection has a constant of this kind, with a value of its own.
+
+\paragraph{Scale.} Each collection has eight configurations, and the intervals resample
+only those. In a simulation with eight blocks the nominal 98.333\% bootstrap interval
+covered the truth about 91\% of the time, which is why we also require the protective
+interval. Claims are limited to these eight configurations and ten seeds. The
+mitigations in \S\ref{sec:r-mit} were trained for two of the three architectures.
+
+\paragraph{Mechanism.} We show that the models are sensitive to the lead. We have not identified which input
+feature carries it. Editing time values in stored inputs restored only part of the accuracy of a
+trained model$^\dagger$, and a real wait also changes which records arrive.
+
+\paragraph{Confounds.} C1 has no condition that changes the lead alone, so the lead
+reading of \S\ref{sec:r-unseen} rests on C2--C4. The comparison of \lina\ with \lin\
+does not separate augmentation from re-linking.
+
+\paragraph{Lab-specific rule.} The bound in the re-linking rule matches how processes
+are spawned in our procedures. For 199 of the 603 base runs we could not
+confirm which bundle belongs to the implant. These runs train the predictor and are
+masked from the selector's loss.
+
+\paragraph{Sequential design.} As \S\ref{sec:protocol} states, each collection was
+designed after seeing the previous one. In C4, leads of 4 and 20\,s had been used
+before; 45\,s was new.
+
+\subsection{Future Work}
+Three directions follow. First, waits that are not empty. The waits we insert in
+training contain no records, whereas a real wait accumulates benign activity, and the
+one condition that stays low for every model combines a short wait with the trained worker.
+Second, the same tests on a second testbed with a different executor. Third,
+public datasets built with these factors varied by design, so that the tests can be run
+by others.
+
+% ===========================================================================
+\section{Related Work}
+
+\subsection{Evaluation Pitfalls in Security ML}
+Arp et al.~\cite{arp} catalog ten pitfalls, among them spurious correlations and
+lab-only evaluation, and show that they are common in published work.
+TESSERACT~\cite{tesseract} addresses a different temporal problem, the ordering of
+training and test data. Closest to our lead-time finding, Flood et al.~\cite{flood}
+report that in CIC-IDS2018 the timestamp is a highly dependent feature and that a
+detector's scores change sharply when it is removed. That is absolute time in network
+flows, found by removing a feature. Ours is a relative wait in host logs, found by
+collecting new data in which only the wait differs. Kaya et al.~\cite{kaya} show that
+malware detectors trained on sandbox traces transfer poorly to endpoint traces.
+
+\subsection{Host-Log Datasets and Benchmarks}
+Bilot et al.~\cite{bilot} analyze eight provenance-based detectors and identify nine
+shortcomings. Liu et al.~\cite{liu} analyze the audit-log datasets those detectors are
+evaluated on and find that synthetic background activity inflates true-negative rates.
+Concurrently with our work, PIDSBench~\cite{pidsbench} records the same attack chains
+under two benign personas and shows that a detector's score on the same attack differs
+sharply between them. It also reports that attack activity in DARPA TC E3 is
+concentrated in time. It trains and tests within one persona and does not exchange them,
+does not vary the wait before the attack, and studies detection.
+
+\subsection{Incomplete Provenance and Temporal Features}
+That audit collection may begin after a process has started is known to builders of
+collectors. Kimm et al.~\cite{improv} recover or stub the missing process records and
+report how many processes are otherwise unresolved. They do not measure the effect on a
+learned model. Our re-linking rule is the model-side counterpart, and our contribution
+there is the measurement. Bounding or relativizing time is established practice in
+sequence modeling. We apply it to a shortcut identified by intervention and report where
+it fails.
+
+% ===========================================================================
+\section{Conclusion}
+
+Next-action predictors trained on a lab collection learn the collection procedure. In
+our testbed they learned which benign workload accompanies each attack, how long the
+recording runs before the attack begins, and that the implant's start is always on
+record. Exchanging the workload cost 21--25 accuracy points over a whole run, and
+changing the wait or the start record cost lineage-based models 58--76 points on early
+predictions without a worker. The test under the usual procedure showed none of it. The three shortcuts are separate, and a fix for
+one can reopen another. Lineage isolation trained with window and lead-stretch
+augmentation removes most of the loss under all three, reaching 96.3--100\% at a wait
+nine times the usual one. None of the 37 public datasets we read varies the wait or the
+recording window by design, so accuracy reported for lab-trained host-log models may
+include whatever the procedure contributed. The three tests
+measure that contribution, and we recommend running them before such a model is
+deployed.
+
+% ===========================================================================
+% ===========================================================================
+
+
+% ===========================================================================
+\cleardoublepage
+\appendix
+\section*{Ethical Considerations}
+\paragraph{Where the attacks ran.} Attacks ran only against virtual machines on
+hardware that we own or are authorized to use, on a virtual network without a route to the outside. During initial setup the three
+Windows machines had temporary Internet access to activate evaluation licenses. No
+attack ran during that time, and no attack targeted a system outside the lab.
+
+\paragraph{What the attacks do.} The agent executes one of 18 allow-listed actions, all of
+them standard administrative commands (Table~\ref{tab:actions}). The files it searches
+for, copies and archives are synthetic, and so are the accounts in the directory. The
+work involves no exploit and uncovered no vulnerability in a third-party product, so
+there is nothing to disclose to a vendor.
+
+\paragraph{People and data.} Benign activity comes from scripts. We recruited no
+participants, and no real person's account, files or traffic entered the logs. As no human
+subjects were involved, we did not seek an ethics review. The logs
+contain lab host names, account names and addresses, which we remove before release.
+
+\paragraph{Who may be affected.} Operators of detectors and builders of datasets benefit
+from knowing that a held-out score can reflect the collection procedure. An attacker
+could use the same result: a long wait before the first action degrades models trained
+this way. Waiting is already common practice for intruders, and the paper gives the
+countermeasure together with the weakness, so we judge publication to be beneficial.
+
+\paragraph{Release.} The agent automates commands that any Windows administrator can type.
+It has no persistence, evasion or lateral movement. We release it only with lab addresses
+removed and the allow-list in place.
+
+\cleardoublepage
+\section*{Open Science}
+We will make the following available to reviewers through an anonymous repository by the
+artifact deadline. Code is licensed under MIT and data under CC BY 4.0. \todo{Add the anonymous link.}
+
+\begin{itemize}
+  \item \textbf{Result reproduction.} Stored predictions of every model in C1--C4 (true
+        label, predicted label and log-probability of the true label, 605{,}780 rows) and
+        a script that recomputes the accuracy and NLL summaries, the twelve primary
+        contrasts and both kinds of interval. It needs Python with NumPy and SciPy, no
+        GPU and no training.
+  \item \textbf{Decision rules.} The rules of the four collections as fixed before
+        collection, with their amendments and hashes.
+  \item \textbf{Code.} Input construction, models, augmentation, training and scoring, with
+        package versions and random seeds.
+  \item \textbf{Models.} The trained checkpoints and their hashes.
+  \item \textbf{Data.} The process-creation and exit records of the runs, with labels, after
+        host names, account names and addresses are replaced.
+  \item \textbf{Collection scripts.} The workers, the action agent and the run driver.
+  \item \textbf{Dataset survey.} The table of Appendix~\ref{app:survey} with the source read for
+        each dataset, and the script of the interval simulation in \S\ref{sec:limits}.
+\end{itemize}
+
+\noindent Virtual machine images are not shared, because they contain licensed operating
+systems. The collection scripts and Table~\ref{tab:actions} are sufficient to rebuild the
+runs on other machines.
+
+\cleardoublepage
+\bibliographystyle{plainurl}
+\bibliography{refs}
+
+\cleardoublepage
+\section{Decision Rules and Protocol Deviations}
+\label{app:rules}
+
+\paragraph{Rules.} Table~\ref{tab:rules} lists what was fixed before each collection. In
+all four, a primary contrast passes only if the bootstrap interval and the protective
+interval both exclude zero. Two wording rules also applied. A model may be called level
+with a reference only if the 95\% upper bound of its NLL difference is at most $+0.050$
+and the 95\% lower bound of its accuracy difference is at least $-3$ points. Results that
+fail a rule are reported with the same prominence.
+
+\begin{table*}[t]
+\centering\small
+\begin{tabular}{@{}lp{4.6cm}lp{3.6cm}p{3.1cm}l@{}}
+\toprule
+ & Primary contrast (NLL) & Level & Minimum eligible runs & Positive control & Result \\
+\midrule
+C1 & \lin\ minus \mixed\ over three \textsc{Unseen} conditions, all boundaries & 98.333\% & 2 of 4 per cell, 12 of 16 per family & \tied: \textsc{Exchanged} minus \textsc{Matched} above 0 & 2 of 3 \\
+C2 & \lin: 9.5\,s minus usual, no worker, early & 98.333\% & 1 of 2 per cell, 6 of 8 per family & none separate & 3 of 3 \\
+C3 & \linas\ minus \lin\ at 4 and 20\,s, early; same for \textsc{PreStart} & 97.5\% each & as C2 & \lin: delayed minus usual above 0 & 2 of 2; 2 of 2 \\
+C4 & \linal\ minus \lina\ at 20\,s, with and without worker, early & 97.5\% & as C2 & \lina: 20\,s minus usual above 0 & 2 of 2 \\
+\bottomrule
+\end{tabular}
+\caption{Rules fixed before each collection, and the outcome. A cell is one condition under
+one configuration.}
+\label{tab:rules}
+\end{table*}
+
+\paragraph{Excluded runs.} 17 of 736 attempts were ineligible and were not replaced. In ten a
+lead or a worker-to-attack interval exceeded a limit fixed in advance (seven in C1, one in
+C3, two in C4). In seven the implant's records could not be bound uniquely to the action
+requests (one in C2, two in C3, four in C4).
+
+\paragraph{Deviations before labels were read.}
+\begin{itemize}
+  \item C1: a condition with the trained workers on the launch path of the new ones was dropped
+        before collection because its preparation runs missed a timing criterion. The
+        launch path is therefore not separated from the worker (\S\ref{sec:limits}).
+  \item C1: inference stopped after 100 of 120 models on an import error in the launcher.
+        The remaining 20 were run with a corrected launcher. Ten of the first 100, re-run
+        with it, gave byte-identical output.
+  \item C2: the first start stopped on a technical fault. Collection was restarted under new run
+        identifiers and a new seal, and the earlier attempts are not among the 736. The
+        preparation path was repaired once more before the main collection.
+\end{itemize}
+
+\paragraph{Deviations after the primary result was read.}
+\begin{itemize}
+  \item C2: the report generator was corrected (it read a plain file as compressed). No model,
+        input or score changed.
+  \item C3: a path error in the exploratory re-scoring of earlier runs was corrected after the
+        primary scores and before the exploratory ones were read.
+\end{itemize}
+
+\paragraph{Order of development.} $\tau$, the re-linking bound and the augmentation ranges were
+fixed from training data, after the results of C1 and C2 had shown that the lead and the
+start record matter. \linal\ was designed after C3. Loss weights were carried over from
+earlier experiments and were not tuned on any test collection.
+
+\section{Actions and Models}
+\label{app:models}
+
+Table~\ref{tab:actions} lists the 18 actions and Table~\ref{tab:hyper} the models. The
+adapted models keep the encoder design of the cited work and are trained on our task with
+the same input records and loss. They are not reproductions of the full systems: the
+LogBERT-style model has no masked pre-training, the ORTHRUS adaptation has no temporal
+neighbor sampling or attack reconstruction, and the BiTA adaptation has no graph memory.
+
+\paragraph{Losses.} With $L_b$ the cross-entropy on base prefixes and $L_f$ that on the
+further stream, \tied\ and \mixed\ minimize $L_b+0.25\,L_f$. \dropc\ replaces $L_f$ by the
+mean over the two views and adds the Kullback--Leibler divergence from the view without worker
+records to the full view, with weight 1. \lin\ and the models built on it add the
+selector's cross-entropy, averaged over the two streams. \textsc{Ref} without lineage
+isolation also carries an input-gradient penalty with weight 0.1.
+
+\begin{table}[t]
+\centering\footnotesize\setlength{\tabcolsep}{4pt}
+\begin{tabular}{@{}llr@{}}
+\toprule
+Action & Command & Test \\
+\midrule
+Current user & \texttt{cmd /c echo} (user name) & yes \\
+User privileges & \texttt{whoami /all} & \\
+Group membership & \texttt{whoami /groups} & \\
+Network configuration & \texttt{ipconfig /all} & yes \\
+Running processes & \texttt{tasklist /v} & yes \\
+Services & \texttt{sc query state= all} & yes \\
+System information & \texttt{systeminfo} & yes \\
+Registry key & \texttt{reg query} (policy key) & \\
+Socket state & \texttt{netstat -ano} & \\
+SMB connections & \texttt{net use} & yes \\
+NetBIOS name table & \texttt{nbtstat -A} (lab host) & yes \\
+Port probe & \texttt{Test-NetConnection} & yes \\
+File discovery & \texttt{where /r} (text files) & yes \\
+File staging & \texttt{robocopy} & yes \\
+Archive creation & \texttt{tar -a -c -f} & yes \\
+Directory users & \texttt{Get-ADUser} & \\
+Directory groups & \texttt{Get-ADGroup} & \\
+Directory computers & \texttt{Get-ADComputer} & \\
+\bottomrule
+\end{tabular}
+\caption{The 18 actions. Test: occurs in the \textsc{File} or \textsc{Network} procedures.}
+\label{tab:actions}
+\end{table}
+
+\begin{table*}[t]
+\centering\small
+\begin{tabular}{@{}llrrl@{}}
+\toprule
+Model & Encoder & Parameters & With \lin & Learning rate \\
+\midrule
+\textsc{Ref}  & GRU over receipt batches, width 64; attention over related processes & 59{,}882 & 48{,}955 & 0.002 \\
+\textsc{Gru}  & one-layer GRU over records, width 128 & 122{,}810 & 122{,}939 & 0.002 \\
+\textsc{Lstm} & one-layer LSTM over records, width 128 & 155{,}834 & 155{,}963 & 0.002 \\
+LogBERT-style & two-layer Transformer, four heads, width 64 & 116{,}602 & -- & 0.001 \\
+ORTHRUS-adapted & two graph Transformer layers, 128 units, eight heads, dropout 0.5 & 456{,}154 & -- & 0.002 \\
+BiTA-adapted  & bidirectional GRU, 24 units per direction, and one Transformer layer & 44{,}378 & -- & 0.002 \\
+\bottomrule
+\end{tabular}
+\caption{Models. All use AdamW with weight decay 0.01, gradient clipping at norm 2, a cosine
+schedule from the listed rate to one tenth of it, and 1{,}346 updates. A record is encoded
+from embeddings of its image name, command tokens (at most 96, averaged), command hint,
+event type and exit status, and three numbers: two times and the link flag.}
+\label{tab:hyper}
+\end{table*}
+
+\section{Dataset Survey}
+\label{app:survey}
+Table~\ref{tab:survey} lists the 37 datasets. We read the official documentation or the
+paper of each, and the released files where we could open them, and recorded whether one
+attack was captured under more than one benign background. \todo{Authors: check each row
+against its source before submission.}
+
+\input{app_survey}
+
+\section{Additional Results}
+\label{app:more}
+Table~\ref{tab:twelve} gives all twelve groups under delay. Tables~\ref{tab:perb} and
+\ref{tab:fam} break \linal\ down by boundary, family and seed. Table~\ref{tab:meas}
+gives the measured leads and the number of eligible runs.
+
+\input{app_results}
+
+\end{document}

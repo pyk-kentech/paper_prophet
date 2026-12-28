@@ -1,0 +1,59 @@
+\begin{table*}[p]
+\centering\footnotesize
+\begin{tabular}{@{}lll@{}}
+\toprule
+Dataset & Year & How attacks and benign activity are paired \\
+\midrule
+\multicolumn{3}{@{}l}{\emph{Tied: single context (12)}} \\
+\href{https://github.com/FiveDirections/OpTC-data}{DARPA OpTC} & 2019 & Three campaigns, one per day, on mostly different hosts \\
+\href{https://github.com/purseclab/ATLAS}{ATLAS} & 2021 & Ten attacks, one recording each \\
+\href{https://arxiv.org/abs/2401.01341}{ATLASv2} & 2023 & The ATLAS scenarios re-run, one window each \\
+\href{https://github.com/PKU-ASAL/Simulated-Data}{NodLink simulated data} & 2024 & Five attacks, one host and window each; benign data in separate files \\
+\href{https://fkie-cad.github.io/COMIDDS/content/datasets/dedale}{DEDALE} & 2025 & One campaign, each stage once \\
+\href{https://www.sciencedirect.com/science/article/pii/S1389128623001330}{Unraveled} & 2023 & Three attacker groups, one campaign each \\
+\href{https://arxiv.org/abs/2407.11278}{CICAPT-IIoT} & 2024 & One campaign within a three-day window \\
+\href{https://research.unsw.edu.au/projects/toniot-datasets}{TON\_IoT} & 2020 & One window per attack type, read from sample timestamps \\
+\href{https://www.unb.ca/cic/datasets/ids-2017.html}{CIC-IDS2017} & 2017 & One weekday slot per attack type \\
+\href{https://www.unb.ca/cic/datasets/ids-2018.html}{CSE-CIC-IDS2018} & 2018 & 9 of 14 attacks on one day, 5 on two adjacent days \\
+\href{https://sailik1991.github.io/files/DAPT\_at\_MLHat2020.pdf}{DAPT 2020} & 2020 & Four attack stages, one day each \\
+\href{https://www.unb.ca/cic/datasets/ids.html}{ISCX IDS 2012} & 2012 & One day per attack type in the official schedule \\
+\midrule
+\multicolumn{3}{@{}l}{\emph{Tied: dedicated background (3)}} \\
+\href{https://dbs.uni-leipzig.de/files/research/publications/2019-5/pdf/BSI-LID-DS.pdf}{LID-DS 2019} & 2019 & Benign behavior defined per scenario; some scenarios share it \\
+\href{https://github.com/LID-DS/LID-DS}{LID-DS 2021} & 2021 & 15 scenarios, each with its own target and benign behavior \\
+\href{https://arxiv.org/abs/2001.01525}{UNICORN SC-1/SC-2} & 2020 & Benign and attack graphs built per scenario \\
+\midrule
+\multicolumn{3}{@{}l}{\emph{Attack recurs, background difference not designed or documented (3)}} \\
+\href{https://github.com/darpa-i2o/Transparent-Computing/blob/master/README-E3.md}{DARPA TC E3} & 2018 & Some attacks recur over days; daily benign differences not recorded \\
+DARPA TC E5 & 2019 & Some attacks recur over hosts and days; benign differences not recorded \\
+\href{https://github.com/fkie-cad/socbed}{SOCBED example data} & 2021 & One chain run 40 times with the same simulated user behavior \\
+\midrule
+\multicolumn{3}{@{}l}{\emph{Crossed: same attack under more than one background (10)}} \\
+\href{https://zenodo.org/records/3723083}{AIT-LDSv1} & 2020 & Two attacks on four testbeds with different users \\
+\href{https://zenodo.org/records/5789064}{AIT-LDSv2} & 2022 & One multi-stage chain on eight testbeds with different users \\
+\href{https://arxiv.org/abs/2612.12181}{PIDSBench} & 2026 & 3 of 5 chains under two benign personas \\
+\href{https://arxiv.org/abs/2508.02942}{LMDG} & 2025 & Seven scenarios, 35 runs, one randomized benign schedule \\
+\href{https://datarepository.kth.se/records/4mh6z-zw065}{ADS-24} & 2026 & User emulation and network drawn at random per run \\
+\href{https://kilthub.cmu.edu/articles/dataset/Insider\_Threat\_Test\_Dataset/12841247}{CERT r4.2, r5.2} & -- & Each scenario assigned to several simulated users \\
+\href{https://research.unsw.edu.au/projects/unsw-nb15-dataset}{UNSW-NB15} & 2015 & Nine attack families mixed into one generated background \\
+\href{https://www.stratosphereips.org/datasets-ctu13}{CTU-13} & 2011 & 3 of 7 malware families repeated on different days \\
+\href{https://www.ll.mit.edu/r-d/datasets/1999-darpa-intrusion-detection-evaluation-dataset}{DARPA 1998/1999} & 1999 & Attacks repeated over days of one traffic generator \\
+\href{https://csr.lanl.gov/data/cyber1/}{LANL 2015} & 2015 & Red-team logins within 58 days of enterprise data \\
+\midrule
+\multicolumn{3}{@{}l}{\emph{No background activity (5)}} \\
+\href{https://zenodo.org/records/18861762}{CAM-LDS} & 2026 & Attacks recorded without user emulation \\
+\href{https://ieee-dataport.org/documents/pwnjutsu-dataset}{PWNJUTSU} & 2022 & 22 participants attack separate environments \\
+\href{https://github.com/OTRF/Security-Datasets}{OTRF Security Datasets} & -- & Short recordings around each attack \\
+\href{https://github.com/splunk/attack\_data}{Splunk attack\_data} & -- & Attacks run in a lab without users \\
+\href{https://github.com/sbousseaden/EVTX-ATTACK-SAMPLES}{EVTX-ATTACK-SAMPLES} & -- & Short excerpts per technique \\
+\midrule
+\multicolumn{3}{@{}l}{\emph{Could not be determined (4)}} \\
+\href{https://arxiv.org/abs/1602.04844}{StreamSpot} & 2016 & Benign activity during the attack is not stated \\
+\href{https://research.unsw.edu.au/projects/adfa-ids-datasets}{ADFA-LD} & 2013 & Host state during attacks is not stated \\
+\href{https://data.mendeley.com/datasets/5x68fv63sh/2}{Linux-APT 2024} & 2024 & Run counts and benign generation are not stated \\
+\href{https://github.com/splunk/botsv1}{Splunk BOTS v1--v3} & -- & Run counts and schedule are not stated \\
+\bottomrule
+\end{tabular}
+\caption{The 37 public datasets of \S\ref{sec:bg-data}. Names link to the source we read.}
+\label{tab:survey}
+\end{table*}
